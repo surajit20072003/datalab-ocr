@@ -1,0 +1,17 @@
+# environments, models, data and logs are created by install.sh / at runtime
+.venv/
+hf_cache/
+models/
+output/
+data/
+logs/
+apps/api/uploads/
+__pycache__/
+*.pyc
+# secrets / machine-specific config
+.env
+local.env
+apps/*/local.env
+# tool output
+graphify-out/
+.graphifyignore

@@ -1,0 +1,65 @@
+================================================================
+Datalab Marker OCR - QUICK GUIDE (copy-paste friendly)
+================================================================
+
+INSTALLED & RUNNING AT:  /nvme0n1-disk/nvme01/datalab-OCR
+
+URLS (24/7, auto-restart):
+  WebUI (GUI):  http://<SERVER-IP>:8501
+  API docs:     http://<SERVER-IP>:8000/docs
+  API root:     http://<SERVER-IP>:8000
+  (OCR inference server: docker container "surya-vllm" on port 8011)
+
+=== USE THE WEBUI (easiest) ===
+Open http://<SERVER-IP>:8501 in a browser, upload a PDF/image,
+pick options, hit convert, download result.
+
+=== USE THE API ===
+1) Convert a file already on the server:
+   curl -X POST http://localhost:8000/marker -H "Content-Type: application/json" \
+     -d '{"filepath":"/path/to/file.pdf","page_range":"0-3","output_format":"markdown"}'
+
+2) Upload your own file:
+   curl -X POST http://localhost:8000/marker/upload \
+     -F "output_format=json" -F "file=@/path/to/file.pdf"
+
+3) Python:
+   import requests
+   r = requests.post("http://localhost:8000/marker", json={
+       "filepath": "/path/to/file.pdf", "output_format": "markdown"})
+   print(r.json()["output"])
+
+Valid output_formats: markdown | json | html | chunks
+Other params: page_range, force_ocr (true for scans), paginate_output, mode (balanced|fast)
+
+=== USE THE CLI ===
+   .venv/bin/marker_single file.pdf --output_dir out/          # markdown
+   .venv/bin/marker_single file.pdf --output_format json --page_range "0-3"
+   .venv/bin/marker folder/ --output_dir out/ --workers 8      # batch
+
+=== API KEYS ===
+   The local API (port 8000) needs NO key - it is open on this network.
+   Keys are only for optional LLM hybrid mode (--use_llm):
+     Gemini    -> set GOOGLE_API_KEY (or --gemini_api_key)
+     OpenAI    -> set OPENAI_API_KEY + OPENAI_BASE_URL + OPENAI_MODEL
+     Claude    -> set ANTHROPIC_API_KEY + CLAUDE_MODEL_NAME
+     Ollama (free, local, no key):
+       .venv/bin/marker_single f.pdf --use_llm \
+         --llm_service marker.services.ollama.OllamaService \
+         --ollama_base_url http://localhost:11434 --ollama_model qwen3-coder:30b
+
+=== ADMIN / MONITORING ===
+   sudo systemctl status|restart datalab-marker-api
+   sudo systemctl status|restart datalab-marker-gui
+   sudo journalctl -u datalab-marker-api -f
+   docker logs -f surya-vllm
+   .venv/bin/python scripts/test_api.py    # run full endpoint test suite
+
+=== FILES ===
+   Config:  /nvme0n1-disk/nvme01/datalab-OCR/.env
+   Logs:    /nvme0n1-disk/nvme01/datalab-OCR/logs/
+   Samples: /nvme0n1-disk/nvme01/datalab-OCR/data/samples/
+   Guide:   /nvme0n1-disk/nvme01/datalab-OCR/USAGE_GUIDE.md
+
+Ports used by marker: 8000 (API), 8501 (GUI), 8011 (inference).
+================================================================

@@ -1,0 +1,10 @@
+# Top-level pins, captured from the working server (2026-11). PyTorch is installed by install.sh from
+# the CUDA 12.9 index (needed for Blackwell GPUs; also fine on RTX 40xx):
+#   torch==2.8.0  torchvision==0.23.0   (torchaudio is not needed)
+# requirements.lock.txt is the full `pip freeze` of the working venv, for reference/debugging.
+marker-pdf[full]==2.0.0
+surya-ocr==0.22.1
+fastapi==0.141.1
+uvicorn==0.52.1
+python-multipart==0.0.32
+streamlit==1.61.1
