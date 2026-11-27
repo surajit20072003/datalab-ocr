@@ -1,10 +1,9 @@
 #!/usr/bin/env bash
 # =============================================================================
 # verify.sh — health check for a datalab-OCR install.
-#   bash verify.sh          read-only checks, plus one tiny text-PDF conversion (no OCR, fast)
-#   bash verify.sh --ocr    ALSO a real scan test: starts the surya-vllm container if it is stopped,
-#                           OCRs a generated image, then puts the container back as it was.
-#                           (uses ~12 GB of GPU memory for ~2 minutes: don't run during OCR jobs)
+#   sudo bash verify.sh        health checks plus one tiny text-PDF conversion (this starts OCR too)
+#   sudo bash verify.sh --ocr  ALSO a real scan test through the gateway
+#                              (OCR uses ~12 GB of GPU memory until it has been idle long enough)
 # Exit 1 on any FAIL (WARN never fails).
 # =============================================================================
 set -uo pipefail
@@ -18,7 +17,7 @@ bad()  { printf "  ${R}FAIL${N}  %-34s %s\n" "$1" "${2:-}"; FAIL=$((FAIL+1)); }
 warn() { printf "  ${Y}WARN${N}  %-34s %s\n" "$1" "${2:-}"; WARNS=$((WARNS+1)); }
 env_get() { grep -E "^[[:space:]]*$1=" .env 2>/dev/null | tail -1 | cut -d= -f2- | sed -E 's/\r$//'; }
 code_of() { local u="$1" c; shift; c=$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 "$@" "$u" 2>/dev/null) || true; echo "${c:-000}"; }
-unit_port() { systemctl cat "$1" 2>/dev/null | grep -oE -- "--(server\.)?port[ =][0-9]+" | grep -oE "[0-9]+" | head -1; }
+unit_port() { systemctl cat "$1" 2>/dev/null | grep -oE -- "(--port[ =]|STREAMLIT_SERVER_PORT=)[0-9]+" | grep -oE "[0-9]+" | head -1; }
 SCRATCH="$(mktemp -d)"; trap 'rm -rf -- "$SCRATCH"' EXIT
 
 echo "== Config =="
@@ -42,12 +41,16 @@ except Exception as e: print('FAIL', str(e).splitlines()[0][:110])" 2>&1 | tail 
 else bad "venv python" ".venv/bin/python3.11 missing"; fi
 
 echo "== Services =="
-API_PORT="$(unit_port datalab-marker-api)"; API_PORT="${API_PORT:-8000}"; GUI_PORT="$(unit_port datalab-marker-gui)"; GUI_PORT="${GUI_PORT:-8501}"
-for u in datalab-marker-api datalab-marker-gui; do systemctl is-active --quiet "$u" && ok "$u active" || bad "$u active" "sudo systemctl status $u"; done
-[ "$(code_of "http://localhost:$API_PORT/docs")" = 200 ] && ok "API :$API_PORT/docs" || bad "API :$API_PORT/docs" "no answer"
+MARKER_PORT="$(unit_port datalab-marker-api)"; MARKER_PORT="${MARKER_PORT:-8001}"
+API_PORT="$(unit_port datalab-ocr-gateway)"; API_PORT="${API_PORT:-8000}"; GUI_PORT="$(unit_port datalab-marker-gui)"; GUI_PORT="${GUI_PORT:-8501}"
+for u in datalab-marker-api datalab-marker-gui datalab-ocr-gateway; do systemctl is-active --quiet "$u" && ok "$u active" || bad "$u active" "sudo systemctl status $u"; done
+[ "$(code_of "http://localhost:$MARKER_PORT/docs")" = 200 ] && ok "Marker :$MARKER_PORT" || bad "Marker :$MARKER_PORT" "no answer"
+[ "$(code_of "http://localhost:$API_PORT/health")" = 200 ] && ok "gateway :$API_PORT/health" || bad "gateway :$API_PORT/health" "no answer"
+c=$(code_of "http://localhost:$API_PORT/marker/upload" -X POST); [ "$c" = 401 ] && ok "gateway requires the key" || bad "gateway requires the key" "POST without key -> HTTP $c"
+c=$(code_of "http://localhost:$API_PORT/marker" -X POST -H "X-API-Key: $(env_get DATALAB_API_KEY)"); [ "$c" = 404 ] && ok "server file paths not exposed" || bad "server file paths not exposed" "POST /marker -> HTTP $c"
 [ "$(code_of "http://localhost:$GUI_PORT/")" = 200 ] && ok "GUI :$GUI_PORT" || bad "GUI :$GUI_PORT" "no answer"
-open=$(ss -ltn 2>/dev/null | awk '{print $4}' | grep -cE "^(0\.0\.0\.0|\*|\[::\]):($API_PORT|$GUI_PORT)$")
-[ "$open" -eq 0 ] && ok "API/GUI not public" "bound to loopback" || warn "API/GUI not public" "no authentication, yet $open port(s) listen on all interfaces: restrict with a firewall or --bind 127.0.0.1"
+open=$(ss -ltn 2>/dev/null | awk '{print $4}' | grep -cE "^(0\.0\.0\.0|\*|\[::\]):($MARKER_PORT|$GUI_PORT|8011)$")
+[ "$open" -eq 0 ] && ok "Marker/GUI/OCR not public" "bound to loopback" || bad "Marker/GUI/OCR not public" "$open port(s) without authentication listen on all interfaces"
 
 echo "== OCR engine (surya-vllm) =="
 if docker inspect surya-vllm &>/dev/null; then
@@ -76,21 +79,16 @@ for o in offs: out += b"%010d 00000 n \n" % o
 out += b"trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n" % (len(objs)+1, x)
 open(sys.argv[1] + "/t.pdf", "wb").write(out)
 PY
-convert() { curl -s --max-time "$2" -X POST "http://localhost:$API_PORT/marker/upload" -F "output_format=markdown" -F "file=@$1" 2>/dev/null | python3 -I -c "
+# The key goes to curl through a config on stdin, so it never shows in the process list
+convert() { printf 'header = "X-API-Key: %s"\n' "$(env_get DATALAB_API_KEY)" | curl -s -K - --max-time "$2" -X POST "http://localhost:$API_PORT/marker/upload" -F "output_format=markdown" -F "file=@$1" 2>/dev/null | python3 -I -c "
 import sys, json
-try: d = json.loads(sys.stdin.read()); print((d.get('output') or '').replace('\n', ' ')[:160] if d.get('success') else 'ERR ' + str(d.get('error'))[:100])
+try: d = json.loads(sys.stdin.read()); print((d.get('output') or '').replace('\n', ' ')[:160] if d.get('success') else 'ERR ' + str(d.get('detail') or d.get('error'))[:160])
 except Exception: print('ERR no/invalid answer')"; }
-r=$(convert "$SCRATCH/t.pdf" 120); [[ "$r" == *"Quarterly Report"* ]] && ok "text-PDF conversion" "$r" || bad "text-PDF conversion" "$r"
+r=$(convert "$SCRATCH/t.pdf" 600); [[ "$r" == *"Quarterly Report"* ]] && ok "text-PDF conversion" "$r" || bad "text-PDF conversion" "$r"
 
 if $DO_OCR; then
   echo "== Real OCR test (--ocr) =="
-  if ! docker inspect surya-vllm &>/dev/null; then bad "scan OCR" "no surya-vllm container"
-  else
-    was=$(docker inspect -f '{{.State.Status}}' surya-vllm)
-    [ "$was" = running ] || { docker start surya-vllm >/dev/null 2>&1 || bad "start surya-vllm" "docker start failed"; }
-    ready=false; for _ in $(seq 1 72); do [ "$(code_of http://127.0.0.1:8011/v1/models)" = 200 ] && { ready=true; break; }; sleep 5; done
-    if $ready; then
-      .venv/bin/python3.11 -I - "$SCRATCH" <<'PY'
+  .venv/bin/python3.11 -I - "$SCRATCH" <<'PY'
 import sys
 from PIL import Image, ImageDraw, ImageFont
 img = Image.new("RGB", (1200, 400), "white"); d = ImageDraw.Draw(img)
@@ -99,12 +97,10 @@ except Exception: f = ImageFont.load_default()
 d.text((60, 90), "Invoice 2026-114", fill="black", font=f); d.text((60, 190), "Total amount due: 4,250 rupees", fill="black", font=f)
 img.save(sys.argv[1] + "/s.png")
 PY
-      r=$(convert "$SCRATCH/s.png" 240); [[ "$r" == *"Invoice"* && "$r" == *"4,250"* ]] && ok "scanned-image OCR" "$r" || bad "scanned-image OCR" "${r:-empty output (silent failure)}"
-    else bad "surya-vllm ready" "did not become healthy in 6 min: docker logs surya-vllm"; fi
-    [ "$was" = running ] || { docker stop surya-vllm >/dev/null 2>&1; ok "container restored" "back to '$was'"; }
-  fi
+  # No manual docker start: the gateway has to start OCR itself
+  r=$(convert "$SCRATCH/s.png" 600); [[ "$r" == *"Invoice"* && "$r" == *"4,250"* ]] && ok "scanned-image OCR" "$r" || bad "scanned-image OCR" "${r:-no answer}"
 else
-  warn "scanned-image OCR" "not tested (run: bash verify.sh --ocr). NOTE: with the container stopped the API answers success:true with EMPTY text for scans"
+  warn "scanned-image OCR" "not tested (run: sudo bash verify.sh --ocr)"
 fi
 
 echo

@@ -1,28 +1,75 @@
 # datalab-OCR
 
 Self-hosted [Datalab Marker](https://github.com/datalab-to/marker) (PDF/image/Office to Markdown, HTML or JSON) with the
-Surya OCR model served by vLLM. This repo holds only the installer and config. Marker and Surya are installed
+Surya OCR model served by vLLM. This repo holds the installer, config and a small gateway. Marker and Surya come
 from PyPI at pinned versions (`marker-pdf 2.0.0`, `surya-ocr 0.22.1`, `torch 2.8.0+cu129`).
 
+Runs on one GPU by default (`--gpu N` to choose another).
+
+## Install
+
 ```bash
-git clone <this repo> datalab-OCR && cd datalab-OCR
-bash install.sh            # venv, packages, models, vLLM container, systemd services   (--help for options)
-bash verify.sh             # health check;  bash verify.sh --ocr  adds a real scanned-image test
+sudo cp -r datalab-OCR /opt/        # the service users must be able to read the folder
+cd /opt/datalab-OCR
+sudo bash install.sh                # --help for options
+sudo bash verify.sh --ocr           # health check plus a real scanned-image test
 ```
 
-| Part | Where |
-|---|---|
-| Marker API (`/marker`, `/marker/upload`, `/docs`) | port 8000 |
-| Marker web GUI (Streamlit) | port 8501 |
-| OCR engine: Docker container `surya-vllm` (vLLM, ~12 GB of GPU memory) | port 8011, created by the installer, **started on demand** |
+## Parts
 
-* **Scanned pages need the `surya-vllm` container running.** `ai-document-presentation-v3` starts and stops it
-  automatically. If you call the API yourself while it is stopped, scans come back as `success: true` with empty text.
-  Start it with `docker start surya-vllm` (about 90 s to become ready), stop it with `docker stop surya-vllm`.
-* **No authentication** on the API or the GUI. Keep them on a private network or behind a firewall
-  (`bash install.sh --bind 127.0.0.1` keeps them local).
-* GPU: `VLLM_GPUS` / `TORCH_DEVICE` in `.env` are the GPU **index** (the installer picks 1 on a multi-GPU machine, 0 on a single GPU).
-* Needs Docker with the NVIDIA runtime, an NVIDIA GPU with 24 GB, and about 40 GB of disk (the vLLM image is 23 GB).
-* Marker/Surya model weights have their own license terms (see Datalab's repository); check them for commercial use.
+| Part | Address | Notes |
+|---|---|---|
+| **Gateway** (use this) | `127.0.0.1:8000` | API key, uploads only, starts and stops OCR |
+| Marker API | `127.0.0.1:8001` | no authentication, this server only |
+| Marker web GUI | `127.0.0.1:8501` | no authentication, this server only |
+| OCR engine, container `surya-vllm` | `127.0.0.1:8011` | started on demand, stopped when idle |
 
-See `USAGE_GUIDE.md` for day-to-day usage (paths in it refer to the original server).
+## Use
+
+```bash
+curl -X POST http://127.0.0.1:8000/marker/upload \
+  -H "X-API-Key: $KEY" -F "output_format=markdown" -F "file=@document.pdf"
+```
+
+Fields: `file`, `output_format` (`markdown|json|html|chunks`), `page_range`, `force_ocr`,
+`paginate_output`, `mode` (`balanced|fast`). The key is `DATALAB_API_KEY` in `.env`.
+
+* The first request after an idle period waits while the OCR engine starts.
+* The gateway runs one conversion at a time.
+* For `json` and `chunks`, only a completely empty result counts as "no text".
+* Errors: `401` key, `413` too large, `422` conversion failed or produced no text, `503` OCR could not
+  start (often: another app is using the GPU).
+* The web GUI does not start OCR. Call `POST /ocr/start` (with the key) first. OCR stops again after
+  the idle time, which GUI use does not reset; without it, scans in the GUI come back empty.
+
+## Settings (`.env`)
+
+| Variable | Default | |
+|---|---|---|
+| `OCR_IDLE_STOP_SECONDS` | `300` | `0` keeps OCR running |
+| `OCR_EXTRA_FREE_GB` | `2` | OCR starts only if free GPU memory >= fraction x total + this |
+| `VLLM_GPU_MEMORY_UTILIZATION` | `0.5` | used when the container is created: after a change `docker rm surya-vllm`, then re-run `install.sh` |
+| `DATALAB_MAX_UPLOAD_MB` | `100` | |
+
+After editing: `sudo systemctl restart datalab-ocr-gateway`.
+
+## Security
+
+* Only the gateway is meant to be reached from outside (through a tunnel or reverse proxy with HTTPS).
+  Never expose ports 8001, 8501 or 8011: they have no authentication, and Marker's `/marker`
+  converts any file path on the server.
+* Marker runs as `datalab` (no Docker, no sudo). The gateway runs as `datalab-gw`, which is in the
+  `docker` group to start and stop OCR. **That group is effectively root.**
+* The key is shared: anyone who has it can use the GPU.
+
+## Limits
+
+* The GPU memory check happens only when OCR starts. It does not coordinate with other GPU apps
+  afterwards.
+* Marker's own models also use GPU memory while its service runs.
+* Needs Docker with nvidia-container-toolkit and an NVIDIA GPU with about 24 GB.
+* Marker/Surya model weights have their own license terms; check them for commercial use.
+
+## Tests
+
+`python tests/test_gateway.py` (fakes, no GPU) and `sudo .venv/bin/python scripts/test_api.py` (real install).
